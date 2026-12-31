@@ -12,8 +12,21 @@ import {
   RefreshCw, 
   X, 
   Play, 
-  ExternalLink 
+  Settings
 } from 'lucide-react';
+import { LlmSettingsModal } from './LlmSettingsModal';
+
+export type QueueLlmSummary = {
+  provider: 'agy-cli' | 'gemini-api';
+  model: string;
+  quotaStatus: 'ok' | 'warning' | 'exhausted' | 'unknown';
+  minRemainingPercent: number | null;
+  fiveHourPercent: number | null;
+  weeklyPercent: number | null;
+  warningMessage: string | null;
+  circuitPaused: boolean;
+  circuitReason: string | null;
+};
 
 export type QueueStatusData = {
   total: number;
@@ -22,6 +35,7 @@ export type QueueStatusData = {
   error: number;
   status: 'idle' | 'processing' | 'stalled';
   oldestPendingMinutes: number;
+  llm?: QueueLlmSummary;
   updatedAt: string;
 };
 
@@ -34,6 +48,7 @@ interface NavigationProps {
 export const Navigation: React.FC<NavigationProps> = ({ activeTab, setActiveTab, totalSavedCount }) => {
   const [queueStatus, setQueueStatus] = useState<QueueStatusData | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isRetrying, setIsRetrying] = useState(false);
   const [retryResult, setRetryResult] = useState<string | null>(null);
 
@@ -101,39 +116,67 @@ export const Navigation: React.FC<NavigationProps> = ({ activeTab, setActiveTab,
                 </h1>
 
                 {/* AI / Queue Status Indicator Pill */}
-                {queueStatus && (
-                  <button
-                    onClick={() => {
-                      setRetryResult(null);
-                      setIsModalOpen(true);
-                    }}
-                    title="คลิกเพื่อดูสถานะคิว AI และสุขภาพระบบ"
-                    className={`flex items-center space-x-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium border transition-all ${
-                      queueStatus.status === 'stalled'
-                        ? 'bg-rose-500/15 border-rose-500/40 text-rose-300 hover:bg-rose-500/25'
-                        : queueStatus.status === 'processing'
-                        ? 'bg-amber-500/15 border-amber-500/40 text-amber-300 hover:bg-amber-500/25 animate-pulse'
-                        : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20'
-                    }`}
-                  >
-                    {queueStatus.status === 'stalled' ? (
-                      <>
-                        <AlertTriangle className="w-3 h-3 text-rose-400" />
-                        <span>AI ติดขัด ({queueStatus.pending || queueStatus.error})</span>
-                      </>
-                    ) : queueStatus.status === 'processing' ? (
-                      <>
-                        <Loader2 className="w-3 h-3 text-amber-400 animate-spin" />
-                        <span>AI กำลังรัน ({queueStatus.pending})</span>
-                      </>
-                    ) : (
-                      <>
-                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
-                        <span>AI พร้อม</span>
-                      </>
-                    )}
-                  </button>
-                )}
+                {queueStatus && (() => {
+                  const llm = queueStatus.llm;
+                  const isLlmBlocked = Boolean(llm?.circuitPaused || llm?.quotaStatus === 'exhausted');
+                  const isLlmWarn = !isLlmBlocked && llm?.quotaStatus === 'warning';
+                  const pillTone =
+                    isLlmBlocked || queueStatus.status === 'stalled'
+                      ? 'bg-rose-500/15 border-rose-500/40 text-rose-300 hover:bg-rose-500/25'
+                      : isLlmWarn
+                      ? 'bg-amber-500/15 border-amber-500/40 text-amber-300 hover:bg-amber-500/25'
+                      : queueStatus.status === 'processing'
+                      ? 'bg-amber-500/15 border-amber-500/40 text-amber-300 hover:bg-amber-500/25 animate-pulse'
+                      : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20';
+
+                  return (
+                    <button
+                      onClick={() => {
+                        setRetryResult(null);
+                        setIsModalOpen(true);
+                      }}
+                      title="คลิกเพื่อดูสถานะคิว AI และสุขภาพระบบ"
+                      className={`flex items-center space-x-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium border transition-all ${pillTone}`}
+                    >
+                      {isLlmBlocked ? (
+                        <>
+                          <AlertTriangle className="w-3 h-3 text-rose-400" />
+                          <span>{llm?.quotaStatus === 'exhausted' ? 'โควตา agy หมด' : 'AI หยุดชั่วคราว'}</span>
+                        </>
+                      ) : queueStatus.status === 'stalled' ? (
+                        <>
+                          <AlertTriangle className="w-3 h-3 text-rose-400" />
+                          <span>AI ติดขัด ({queueStatus.pending || queueStatus.error})</span>
+                        </>
+                      ) : isLlmWarn ? (
+                        <>
+                          <AlertTriangle className="w-3 h-3 text-amber-400" />
+                          <span>โควตา agy ใกล้เต็ม ({llm?.minRemainingPercent}%)</span>
+                        </>
+                      ) : queueStatus.status === 'processing' ? (
+                        <>
+                          <Loader2 className="w-3 h-3 text-amber-400 animate-spin" />
+                          <span>AI กำลังรัน ({queueStatus.pending})</span>
+                        </>
+                      ) : (
+                        <>
+                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+                          <span>AI พร้อม</span>
+                        </>
+                      )}
+                    </button>
+                  );
+                })()}
+
+                {/* LLM Settings Button */}
+                <button
+                  onClick={() => setIsSettingsOpen(true)}
+                  title="ตั้งค่า LLM & โควตา agy"
+                  aria-label="ตั้งค่า LLM"
+                  className="p-1 rounded-full text-slate-400 hover:text-indigo-300 hover:bg-white/10 border border-white/5 transition-colors"
+                >
+                  <Settings className="w-3.5 h-3.5" />
+                </button>
               </div>
 
               <p className="text-xs text-slate-400 flex items-center space-x-1.5">
@@ -211,7 +254,11 @@ export const Navigation: React.FC<NavigationProps> = ({ activeTab, setActiveTab,
                 </div>
                 <div>
                   <h3 className="font-bold text-base text-white">สถานะคิว AI & ระบบ</h3>
-                  <p className="text-xs text-slate-400">Background Worker (Inngest + Gemini)</p>
+                  <p className="text-xs text-slate-400">
+                    {queueStatus?.llm?.provider === 'agy-cli'
+                      ? `Inngest + agy CLI (${queueStatus.llm.model})`
+                      : `Inngest + Gemini API (${queueStatus?.llm?.model ?? 'gemini-3.8-flash'})`}
+                  </p>
                 </div>
               </div>
 
@@ -259,11 +306,23 @@ export const Navigation: React.FC<NavigationProps> = ({ activeTab, setActiveTab,
                 ? 'bg-amber-950/40 border-amber-800/60 text-amber-200'
                 : 'bg-emerald-950/30 border-emerald-800/50 text-emerald-200'
             }`}>
-              {queueStatus?.status === 'stalled' ? (
+              {queueStatus?.llm?.circuitPaused ? (
+                <>
+                  <p className="font-semibold text-rose-300 mb-1">⚠️ Circuit Breaker หยุดคิวชั่วคราว</p>
+                  <p>
+                    {queueStatus.llm.circuitReason || 'โควตาหมดหรือสิทธิ์ agy CLI หลุด'} — ระบบไม่ Fallback ไปหา Gemini API อัตโนมัติ กรุณาตรวจสอบในหน้าตั้งค่า LLM
+                  </p>
+                </>
+              ) : queueStatus?.llm?.quotaStatus === 'warning' ? (
+                <>
+                  <p className="font-semibold text-amber-300 mb-1">⚠️ โควตา agy ใกล้เต็ม</p>
+                  <p>{queueStatus.llm.warningMessage}</p>
+                </>
+              ) : queueStatus?.status === 'stalled' ? (
                 <>
                   <p className="font-semibold text-rose-300 mb-1">⚠️ คิวค้างเกิน 15 นาที หรือเกิดข้อผิดพลาด</p>
                   <p>
-                    อาจเกิดจากเครดิต Gemini ใน Google AI Studio หมด หรือติด Rate Limit ชั่วคราว เมื่อเติมเครดิตแล้ว คุณสามารถกดปุ่มสั่งรันต่อด้านล่างได้ทันที
+                    อาจเกิดจากโควตา agy CLI หมด, สิทธิ์ล็อกอินหลุด หรือติด Rate Limit ชั่วคราว (ไม่มีการ Fallback อัตโนมัติไปหา Gemini API) ตรวจสอบและสั่งรันต่อได้จากปุ่มด้านล่าง
                   </p>
                 </>
               ) : queueStatus?.status === 'processing' ? (
@@ -313,6 +372,17 @@ export const Navigation: React.FC<NavigationProps> = ({ activeTab, setActiveTab,
               </button>
 
               <button
+                onClick={() => {
+                  setIsModalOpen(false);
+                  setIsSettingsOpen(true);
+                }}
+                className="p-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-indigo-300 border border-slate-700 transition-colors"
+                title="ตั้งค่า LLM & โควตา agy"
+              >
+                <Settings className="w-4 h-4" />
+              </button>
+
+              <button
                 onClick={() => fetchQueueStatus()}
                 className="p-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-colors"
                 title="รีเฟรชข้อมูลสถานะ"
@@ -323,6 +393,13 @@ export const Navigation: React.FC<NavigationProps> = ({ activeTab, setActiveTab,
           </div>
         </div>
       )}
+
+      {/* LLM Settings & agy Quota Modal */}
+      <LlmSettingsModal
+        isOpen={isSettingsOpen}
+        onClose={() => setIsSettingsOpen(false)}
+        onSaved={() => fetchQueueStatus()}
+      />
     </>
   );
 };

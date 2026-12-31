@@ -1,7 +1,44 @@
 import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/lib/supabase';
+import { evaluateQuotaHealth, getCachedAgyUsage } from '@/lib/ai/agy-cli';
+import { getAiCircuitState } from '@/lib/ai/extract';
+import { getLlmSettings } from '@/lib/ai/settings';
 
 export const dynamic = 'force-dynamic';
+
+function buildLlmSummary() {
+  const settings = getLlmSettings();
+  const circuit = getAiCircuitState();
+  const activeModel = settings.provider === 'agy-cli' ? settings.agyModel : settings.geminiModel;
+
+  if (settings.provider !== 'agy-cli') {
+    return {
+      provider: settings.provider,
+      model: activeModel,
+      quotaStatus: 'unknown' as const,
+      minRemainingPercent: null,
+      fiveHourPercent: null,
+      weeklyPercent: null,
+      warningMessage: null,
+      circuitPaused: circuit.paused,
+      circuitReason: circuit.reason,
+    };
+  }
+
+  const cachedUsage = getCachedAgyUsage();
+  const quota = evaluateQuotaHealth(cachedUsage, settings.agyModel, settings.quotaWarningPercent);
+  return {
+    provider: settings.provider,
+    model: activeModel,
+    quotaStatus: quota.status,
+    minRemainingPercent: quota.minRemainingPercent,
+    fiveHourPercent: quota.fiveHourPercent,
+    weeklyPercent: quota.weeklyPercent,
+    warningMessage: quota.status === 'warning' || quota.status === 'exhausted' ? quota.message : null,
+    circuitPaused: circuit.paused,
+    circuitReason: circuit.reason,
+  };
+}
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -16,6 +53,8 @@ export async function OPTIONS() {
 export async function GET() {
   try {
     const hasSupabase = !!process.env.NEXT_PUBLIC_SUPABASE_URL && !process.env.NEXT_PUBLIC_SUPABASE_URL.includes('placeholder');
+    const llm = buildLlmSummary();
+
     if (!hasSupabase) {
       return NextResponse.json({
         total: 0,
@@ -24,6 +63,7 @@ export async function GET() {
         error: 0,
         status: 'idle',
         oldestPendingMinutes: 0,
+        llm,
         updatedAt: new Date().toISOString(),
       }, { headers: CORS });
     }
@@ -70,6 +110,7 @@ export async function GET() {
       error: errorCount,
       status: systemStatus,
       oldestPendingMinutes,
+      llm,
       updatedAt: new Date().toISOString(),
     }, { headers: CORS });
   } catch (error: any) {

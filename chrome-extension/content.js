@@ -393,6 +393,8 @@ async function autoScrollAndExtract(maxScrolls = 250, scrollDelay = 1200, stopOn
   let previousHeight = 0;
   let noChangeCount = 0;
   let totalSyncedCount = 0;
+  const syncStartedAt = Date.now();
+  let itemOrderIndex = 0;
 
   const result = await new Promise(r => chrome.storage.local.get(['syncedUrls'], r));
   const syncedUrls = new Set(result.syncedUrls || []);
@@ -429,7 +431,12 @@ async function autoScrollAndExtract(maxScrolls = 250, scrollDelay = 1200, stopOn
       if (syncedUrls.has(item.url)) {
         if (stopOnExisting) foundExistingInThisStep = true;
       } else {
-        pending.push(item);
+        // Preserve top-to-bottom order of the Saved page across multiple streamed batches
+        pending.push({
+          ...item,
+          client_created_at: new Date(syncStartedAt - itemOrderIndex * 100).toISOString(),
+        });
+        itemOrderIndex++;
       }
     }
 

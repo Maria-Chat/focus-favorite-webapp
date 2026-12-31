@@ -151,3 +151,19 @@ ssh root@72.62.254.106 'cd /root/focus-favorite-webapp && git pull && npm run bu
 - `fc6fe0f` search results UX (ตาม `docs/MAPVIEW_SEARCH_SPEC.md`): fitBounds ทุกจุดที่ค้นพบ, ปุ่ม "ดูทั้งหมด N จุด", สลับเป็นการ์ดขวาแบบเลื่อน (Desktop) / ปัดแนวนอน (Mobile), Two-way sync หมุดกับการ์ด, Progressive rendering โหลดทีละ 40+30 จุด
 - `f411550` auto-locate on open & zero-jump: เปิดแท็บ Map View แล้วเรียกหาพิกัด GPS ทันที ไม่ force เลือก `allLocations[0]`, จำพิกัดล่าสุดใน `sessionStorage`, แสดง Marker แบบจุดฟ้าขอบขาวคู่รัศมี, และรีเซ็ต `targetMapLocation` เมื่อคลิกแท็บ Map จาก Navbar
 - `42da7f9` multi-items per location: รวมสถานที่ที่มีหลายคลิปเข้าเป็นกลุ่มเดียวกัน, แสดง Badge Counter สีส้ม/ชมพูบนตัวหมุดแผนที่ (Leaflet `divIcon`), และแสดงแผงรายละเอียดแบบ Master-Detail (Header สถานที่ 1 ครั้ง + รายการคลิปทั้งหมดพร้อม Platform Badges) (รายละเอียดดูใน `docs/MAPVIEW_MULTI_ITEMS_SPEC.md`)
+
+## 8. อัปเดต 2026-12-30 — Hybrid LLM Provider (`agy` CLI บน Mac Local)
+- เพิ่มชั้นกลาง AI ใน `src/lib/ai/`:
+  - `agy-cli.ts`: Subprocess wrapper สำหรับ `/usr/local/bin/agy` (`shell: false`, timeout graceful `SIGTERM` → `SIGKILL`, จำกัด buffer 2MB, รัน `cwd` ใน `$TMPDIR/focus-agy-sandbox` ที่ว่างเปล่า, ห้ามใส่ `--dangerously-skip-permissions`, ใส่ `--disable-slash-commands`)
+  - `settings.ts`: เก็บค่า LLM provider/model/เกณฑ์แจ้งเตือนโควตา/auto-clean ใน `.local/llm-settings.json` (เขียนแบบ atomic, อยู่ใน `.gitignore` และ default เป็น `agy-cli` เฉพาะเครื่องที่พบ `agy` binary เพื่อไม่ให้กระทบ VPS)
+  - `extract.ts`: รวม schema 12 topics, Zod validation, `globalThis` Circuit Breaker (Pause 10 นาที), และนโยบาย **ห้าม Fallback อัตโนมัติจาก `agy-cli` ไปหา Gemini API**
+- **การป้องกันดิสก์ Mac เต็มจาก `agy`:**
+  - เปิด `autoCleanConversation: true` เป็นค่าเริ่มต้น เพื่อสั่ง `agy conversations clean --yes <conversation_id>` ทันทีหลังจบงาน batch แต่ละชิ้น (ไม่กระทบ conversation ปกติของผู้ใช้)
+  - อัปเดต `scripts/cleanup.sh` ให้ล้างไฟล์ค้างใน `$TMPDIR/focus-agy-sandbox` ที่เก่ากว่า 60 นาที (ไม่แตะ `~/.gemini/antigravity-cli`)
+- **การถนอมโควตา `agy`:**
+  - ปรับ Inngest `process-saved-item` throttle จาก `30/1m` เป็น `12/1m`
+  - `/api/queue-status` อ่านโควตาจาก cache เท่านั้น ไม่ยิง `agy usage` ทุก 8 วินาที
+  - Vector Embedding (`gemini-embedding-2`, 768-dim) ยังคงใช้ Gemini API ตามเดิมทั้งใน `functions.ts` และ `search/route.ts`
+- **API ใหม่:** `GET/POST /api/llm-settings`, `GET /api/llm-models`, `POST /api/llm-test`
+- **UI ใหม่:** `src/components/LlmSettingsModal.tsx` เชื่อมจากปุ่มฟันเฟืองใน `src/components/Navigation.tsx`
+- ⚠️ หมายเหตุเรื่อง VPS: ตามการตัดสินใจของผู้ใช้ `agy` CLI ใช้เฉพาะบน **Mac Local** เท่านั้น บน VPS ที่ไม่มี `agy` binary ระบบจะ default เป็น `gemini-api` อัตโนมัติ

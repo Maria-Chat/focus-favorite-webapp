@@ -84,6 +84,8 @@ export async function POST(req: NextRequest) {
       return str.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|([^\uD800-\uDBFF]|^)[\uDC00-\uDFFF]/g, '');
     };
 
+    const batchBaseMs = Date.now();
+
     const recordsToInsert = items.map((item, idx) => {
       const titleText = sanitizeText(item.title || item.original_title || 'YouTube Content');
       const captionText = sanitizeText(item.caption || item.original_caption || titleText);
@@ -97,6 +99,15 @@ export async function POST(req: NextRequest) {
         ? 'Tech & Knowledge'
         : 'General Content';
 
+      // Preserve top-to-bottom Saved page order across streamed batches
+      let createdAtIso: string;
+      const clientMs = typeof item.client_created_at === 'string' ? Date.parse(item.client_created_at) : NaN;
+      if (Number.isFinite(clientMs) && clientMs <= batchBaseMs + 60_000) {
+        createdAtIso = new Date(clientMs).toISOString();
+      } else {
+        createdAtIso = new Date(batchBaseMs - idx * 100).toISOString();
+      }
+
       return {
         url: item.url,
         platform: item.platform || 'youtube',
@@ -107,7 +118,7 @@ export async function POST(req: NextRequest) {
         tags: [item.platform || 'youtube', category],
         extracted_locations: [],
         status: 'pending',
-        created_at: new Date().toISOString(),
+        created_at: createdAtIso,
       };
     });
 

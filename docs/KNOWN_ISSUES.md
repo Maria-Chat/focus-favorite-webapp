@@ -105,3 +105,37 @@
 **✅ วิธีป้องกันถาวร (ติดตั้งแล้วบน VPS 2026-11-23):**
 - ตั้ง `crontab` บน VPS (`0 2,14 * * *` = 09:00 และ 21:00 น. เวลาไทย) รัน `/root/supabase-keepalive.sh` เพื่อยิง `GET /rest/v1/saved_items?select=id&limit=1` ไปที่ Supabase ทุก 12 ชั่วโมง
 - อ่านค่า Env จาก `/root/focus-favorite-webapp/.env.local` โดยไม่ hardcode key และจำกัดขนาด log ไว้ที่ 100 บรรทัดล่าสุดใน `/var/log/supabase-keepalive.log`
+
+---
+
+## 6. การใช้งาน Antigravity CLI (`agy`) แทน Gemini API (`src/lib/ai/agy-cli.ts`)
+
+**⚠️ ข้อห้าม (DO NOT):**
+- **ห้าม** ทำ Auto-Fallback จาก `agy-cli` ไปหา Gemini API เมื่อโควตาหมด, สิทธิ์ OAuth หลุด, หรือ `agy` ล่ม — นโยบายของผู้ใช้คือให้แจ้งเตือนบน UI และหยุดคิวชั่วคราวด้วย Circuit Breaker เพื่อป้องกันการกินเครดิต API Key โดยไม่ตั้งใจ
+- **ห้าม** ใส่ `--dangerously-skip-permissions` หรือรัน `agy -p` โดยมี `cwd` เป็นโฟลเดอร์โปรเจกต์ตรงๆ — แคปชั่นจากโซเชียลมีเดียอาจมี Prompt Injection หลอกให้ agent อ่าน/แก้ไฟล์ repo ได้
+- **ห้าม** ใช้ `agy` CLI แทน `gemini-embedding-2` สำหรับ Semantic Search — `agy` ไม่มีคำสั่งสร้าง Embedding และข้อมูลเดิมใน Supabase 10,400+ รายการถูก embed ด้วย `gemini-embedding-2` (768-dim)
+- **ห้าม** parse ผลลัพธ์ `agy models` ด้วย `\s{2,}` อย่างเดียว — เมื่อถูกเรียกแบบ piped (non-TTY) `agy models` คั่น `<id>` และ `<label>` ด้วย **tab (`\t`)**
+- **ห้าม** import ไฟล์ใน `src/lib/ai/*` จาก Client Component (`'use client'`) เพราะใช้ `child_process` และ `fs`
+
+**✅ วิธีที่ถูกต้อง (The Right Way):**
+- รัน `agy -p` ในโฟลเดอร์ว่างแยกต่างหาก (`$TMPDIR/focus-agy-sandbox`) พร้อม `--disable-slash-commands`, `--output-format json`, และ `--json-schema` แล้ว validate ซ้ำด้วย Zod เสมอ
+- parse `agy models` ด้วย regex `(?:\t+|\s{2,})` และตัด ANSI escape codes + แยก `\r`/`\n`
+- เปิด `autoCleanConversation: true` เพื่อให้ระบบลบ `conversation_id` ของงาน batch แต่ละชิ้นด้วย `agy conversations clean --yes <id>` ทันทีหลังรันเสร็จ (ป้องกันดิสก์ Mac เต็ม)
+- เก็บการตั้งค่าใน `.local/llm-settings.json` (gitignored) และ default เป็น `agy-cli` เฉพาะเครื่องที่พบ binary `agy` เท่านั้น (VPS ที่ไม่มี `agy` จะยังคงใช้ `gemini-api` ปลอดภัย)
+
+---
+
+## 7. ลำดับรายการใน Feed กลับหัวหลัง Sync All (`chrome-extension/content.js` + `/api/ingest`)
+
+**อาการที่พบ (เหตุการณ์ 2026-12-31):**
+- หลังรัน "Sync All From Scratch" รอบ 30 ธ.ค. (2,373 รายการ) เปิดหน้า Feed แล้วเจอ Text/Image Post กองอยู่ด้านบนถึง 198/200 รายการ (วิดีโอตัวแรกตกไปอยู่อันดับที่ 99)
+
+**สาเหตุ:**
+- หน้า Feed เรียงตาม `created_at DESC` ซึ่งเดิม `/api/ingest` ตั้งเป็น `new Date().toISOString()` (เวลาตอน batch ไปถึงเซิร์ฟเวอร์)
+- ตอน Sync All ตัว Extension เลื่อนจาก **บน→ล่าง** แล้วแบ่งส่งทีละ 100 รายการ ทำให้ batch แรก (รายการบนสุดของ Facebook Saved ที่มีวิดีโอ ~95%) ได้เวลาเก่ากว่า ส่วน batch ท้ายๆ (ช่วงล่างที่มีโพสต์ ~99%) ได้เวลาใหม่กว่า จึงกลับหัวขึ้นไปอยู่บนสุดของ Feed
+
+**✅ วิธีที่ถูกต้อง (แก้แล้ว 2026-12-31):**
+- ใน `chrome-extension/content.js` (`autoScrollAndExtract`): แนบ `client_created_at = new Date(syncStartedAt - itemOrderIndex * 100).toISOString()` ให้ทุกรายการเพื่อรักษาลำดับบน→ล่างข้ามทุก batch
+- ใน `src/app/api/ingest/route.ts`: ใช้ `client_created_at` (หาก valid และไม่ล้ำอนาคตเกิน 60 วิ) ไม่งั้น fallback เป็น `new Date(batchBaseMs - idx * 100).toISOString()`
+- แก้ลำดับ `created_at` ย้อนหลังของข้อมูลรอบ 30 ธ.ค. (2,373 รายการ) ใน Supabase เรียบร้อยแล้วโดยไม่แตะคอลัมน์อื่น
+- **ห้าม** กลับไปใช้ `new Date().toISOString()` ตรงๆ ใน `.map()` ของ `/api/ingest`

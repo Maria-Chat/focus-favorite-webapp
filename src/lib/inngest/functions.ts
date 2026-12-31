@@ -1,13 +1,22 @@
 import { inngest } from "./client";
 import { supabaseAdmin } from "@/lib/supabase";
-import { generateObject, embed } from "ai";
+import { embed } from "ai";
 import { google } from "@ai-sdk/google";
-import { z } from "zod";
 import { NonRetriableError, RetryAfterError } from "inngest";
 import { spawn } from "child_process";
 import fs from "fs";
 import path from "path";
 import os from "os";
+import {
+  AgyAuthError,
+  AgyQuotaError,
+  AgyRateLimitError,
+  AgyUnavailableError,
+  AiCircuitPausedError,
+  assertAiCircuitReady,
+  extractSavedItemMetadata,
+  tripAiCircuit,
+} from "@/lib/ai/extract";
 
 // ---------------------------------------------------------------------------
 // Resource-safety helpers
@@ -28,11 +37,6 @@ const YTDLP_TIMEOUT_MS = 20_000;
 const MAX_TEXT_CHARS = 8_000;
 const TMP_PREFIX = "fav_";
 
-// Circuit breaker: once the AI provider says "out of credit", stop calling it
-// for a while instead of letting every queued job retry and spam logs.
-let aiPausedUntil = 0; // reset by antigravity
-const AI_PAUSE_MS = 10 * 60_000;
-
 /** One-line, length-capped error log (no giant stack traces). */
 function logError(id: string, label: string, err: any) {
   const status = err?.statusCode ?? err?.status ?? err?.code ?? "";
@@ -48,7 +52,7 @@ function handleAiError(id: string, label: string, err: any): never {
   const isBilling =
     status === 402 || msg.includes("billing") || msg.includes("credit") || msg.includes("prepayment");
   if (isBilling) {
-    aiPausedUntil = Date.now() + AI_PAUSE_MS;
+    tripAiCircuit(`AI quota/billing exhausted (${status || "402"})`);
     throw new NonRetriableError(`AI quota/billing exhausted (${status})`);
   }
   if (status === 429) {
@@ -62,10 +66,14 @@ function handleAiError(id: string, label: string, err: any): never {
 }
 
 function assertAiAvailable() {
-  // temporarily disabled to clear pause state
-  // if (Date.now() < aiPausedUntil) {
-  //   throw new NonRetriableError("AI paused (circuit breaker after billing error)");
-  // }
+  try {
+    assertAiCircuitReady();
+  } catch (err: any) {
+    if (err instanceof AiCircuitPausedError) {
+      throw new NonRetriableError(err.message);
+    }
+    throw err;
+  }
 }
 
 /** Run yt-dlp in an isolated temp dir that is ALWAYS removed afterwards. */
@@ -109,7 +117,7 @@ export const processSavedItem = inngest.createFunction(
     id: "process-saved-item", 
     retries: 2,
     concurrency: 1,
-    throttle: { limit: 30, period: "1m" },
+    throttle: { limit: 12, period: "1m" },
     triggers: [{ event: "app/saved_item.ingested" }] 
   },
   async ({ event, step }) => {
@@ -164,7 +172,7 @@ export const processSavedItem = inngest.createFunction(
     }
     transcript = transcript.slice(0, MAX_TEXT_CHARS);
 
-    // 3. Extract Categories, Tags, Locations via Gemini
+    // 3. Extract Categories, Tags, Locations via configured LLM provider (agy-cli or gemini-api)
     const aiExtracted = await step.run("llm-extraction", async () => {
       assertAiAvailable();
       // Clean up transcript to avoid Facebook login walls polluting the context
@@ -172,77 +180,38 @@ export const processSavedItem = inngest.createFunction(
          ? transcript.split('Page Title:')[0] // Drop the polluted fetch data
          : transcript;
 
-      const prompt = `
-        Analyze the following content (Title + Caption/Transcript):
-        "${item.original_title} - ${cleanTranscript}"
-        
-        Extract the following information:
-        - Topics: You MUST select 1 to 3 relevant topics from this exact list:
-          1. "Tech & AI": Technology, AI, coding, software, apps, tech subscriptions, internet packages, AI courses.
-          2. "Psychology": Mindset, psychology, relationships.
-          3. "Marketing & Business": Online marketing, business, TikTok affiliate/shop.
-          4. "Medical & Health": Medical knowledge, doctor advice, health science.
-          5. "Finance & Tax": Money, investment, taxes.
-          6. "General Knowledge": Other educational content not fitting above.
-          7. "Movie & Series Review": Reviews or discussions about films, series, anime.
-          8. "Entertainment & Comedy": Funny clips, dancing, general entertainment, video games, mobile games.
-          9. "Shopping & Products": Product recommendations, hauls, gadgets, home decor, clothing, cosmetics, supermarket groceries, or DIY items (focus on physical goods, excludes software/food).
-          10. "Cooking & Recipes": How to cook, recipes, food preparation.
-          11. "Food & Cafe": Restaurant reviews, cafe hopping, street food eating.
-          12. "Travel & Event": Tourism, traveling, festivals, exhibitions.
-        - Tags: 5-7 tags. You MUST include BOTH broad umbrella terms (e.g., 'กาแฟ') AND specific details (e.g., 'กาแฟดริป').
-        - Places: A strict list of specific places mentioned. 
-        
-        CRITICAL RULES FOR PLACES:
-        1. ONLY extract the main venues, shops, restaurants, or destinations that are being visited, reviewed, or are the primary subject of the content.
-        2. DO NOT extract public transit stations (e.g., MRT, BTS) or nearby landmarks that are only mentioned as reference points for directions.
-        3. DO NOT extract author names, account names, or 'created by' credits as places (e.g., if a video is by "เครปคุณปาล" but reviewing Kanom Jeen, ignore "เครปคุณปาล").
-        4. DO NOT extract a location just because it is a tagged location in the metadata, IF the actual content has nothing to do with it (e.g., talking about a movie but tagged at a coffee shop).
-        5. If the content does not clearly focus on a physical place to visit, return an empty array for places.
-        6. IF the chosen Topics include 'Food & Cafe' or 'Travel & Event', you MUST output at least one place in the 'places' array. If no specific name is mentioned, you MUST output a place with the name "ไม่พบชื่อสถานที่" (Type: "Unknown").
-      `;
-      
-      const { object } = await generateObject({
-        maxRetries: 0, // Inngest owns retries; avoid hidden retry storms
-        model: google("gemini-3.8-flash"),
-        prompt,
-        schema: z.object({
-          topics: z.array(z.enum([
-            "Tech & AI",
-            "Psychology",
-            "Marketing & Business",
-            "Medical & Health",
-            "Finance & Tax",
-            "General Knowledge",
-            "Movie & Series Review",
-            "Entertainment & Comedy",
-            "Shopping & Products",
-            "Cooking & Recipes",
-            "Food & Cafe",
-            "Travel & Event"
-          ])),
-          tags: z.array(z.string()),
-          places: z.array(z.object({
-            name: z.string(),
-            type: z.string()
-          }))
-        })
-      }).catch((err) => {
+      try {
+        const res = await extractSavedItemMetadata({
+          title: item.original_title || "",
+          transcript: cleanTranscript,
+          itemId: id,
+        });
+        return res.object;
+      } catch (err: any) {
         logError(id, "llm", err);
+        if (err instanceof AiCircuitPausedError) {
+          throw new NonRetriableError(err.message);
+        }
+        if (
+          err instanceof AgyAuthError ||
+          err instanceof AgyQuotaError ||
+          err instanceof AgyUnavailableError
+        ) {
+          tripAiCircuit(err.message);
+          throw new NonRetriableError(err.message);
+        }
+        if (err instanceof AgyRateLimitError || err?.statusCode === 429) {
+          throw new RetryAfterError("AI rate limited", "2m");
+        }
         const msg = String(err?.message ?? "").toLowerCase();
         if (msg.includes("billing") || msg.includes("credit") || msg.includes("prepayment") || err?.statusCode === 402) {
-           aiPausedUntil = Date.now() + AI_PAUSE_MS;
-           throw new NonRetriableError("AI quota/billing exhausted");
-        }
-        if (err?.statusCode === 429) {
-           throw new RetryAfterError("AI rate limited", "2m");
+          tripAiCircuit("AI quota/billing exhausted (402)");
+          throw new NonRetriableError("AI quota/billing exhausted");
         }
         // For other errors (PROHIBITED_CONTENT, invalid json, etc), just return dummy
         console.warn(`[${id}] Fallback to empty AI extraction due to error`);
-        return { object: { topics: [], tags: ["error_fallback"], places: [] } };
-      });
-      
-      return object;
+        return { topics: [], tags: ["error_fallback"], places: [] };
+      }
     });
 
     // 4. Geocode Locations (Google Maps API)

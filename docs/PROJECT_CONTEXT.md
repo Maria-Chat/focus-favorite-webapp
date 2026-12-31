@@ -18,9 +18,9 @@
 - **Database:** Supabase (PostgreSQL + `pgvector`)
 - **Deployment:** Hostinger VPS (Ubuntu) บริหารจัดการด้วย `pm2`
 - **Background Jobs:** Inngest (รันผ่าน `inngest dev` ร่วมกับ `pm2` เพื่อข้ามข้อจำกัด Serverless Timeout)
-- **AI / Machine Learning:**
-  - **Categorization & Extraction:** Gemini API (`gemini-3.8-flash` เรียกผ่าน `@ai-sdk/google`)
-  - **Embeddings:** Gemini API (`gemini-embedding-2` เวกเตอร์ 768-dim)
+- **AI / Machine Learning (Hybrid Architecture):**
+  - **Categorization & Extraction (Default on Mac Local):** Antigravity CLI (`agy`) ผ่าน Subprocess แบบ Non-interactive (`src/lib/ai/agy-cli.ts`) โดยใช้ Google OAuth บนเครื่อง Mac (default model: `gemini-helium-low`) — สลับเป็น **Gemini API (`gemini-3.8-flash`)** เองได้จากหน้าตั้งค่า LLM (ไม่มี Auto-Fallback อัตโนมัติไปหา Gemini API)
+  - **Embeddings:** Gemini API (`gemini-embedding-2` เวกเตอร์ 768-dim — คงไว้เพื่อใช้กับข้อมูลเดิม 10,000+ รายการใน Semantic Search)
   - **Speech-to-Text:** OpenAI API (`whisper-1`)
 - **Tools:** 
   - `yt-dlp` (ติดตั้งตรงบน VPS, ใช้ผ่าน `child_process.spawn`)
@@ -33,7 +33,7 @@
 2. **Queueing:** บันทึกลง Supabase (status: `pending`) → ส่งเข้า Inngest Trigger `app/saved_item.ingested`.
 3. **Background Processing (Inngest `process-saved-item`):**
    - **Audio:** โหลดเสียงด้วย `yt-dlp` ลง Temp Dir -> แปลงเป็นข้อความด้วย Whisper (`whisper-1`).
-   - **Extraction:** นำ Caption + Transcript โยนให้ `gemini-3.8-flash` สกัด Topics, Tags, Places (คืนค่าเป็น JSON/Zod Schema).
+   - **Extraction:** เรียก `extractSavedItemMetadata()` (`src/lib/ai/extract.ts`) ตาม Provider ที่เลือกใน `.local/llm-settings.json` (`agy-cli` บน Mac Local หรือ `gemini-api`) สกัด Topics, Tags, Places (คืนค่าเป็น JSON/Zod Schema).
    - **Geocoding:** นำ Places ไปหาพิกัด Lat/Lng ด้วย Google Maps API.
    - **Vectorization & Save:** นำข้อมูลไปแปลงเป็น Embedding ด้วย `gemini-embedding-2` และอัปเดตลง Supabase (status: `completed`).
 
@@ -42,8 +42,9 @@
 ## 4. Resource Safety & Operational Guidelines (สำคัญมาก ⚠️)
 โปรเจกต์นี้มีข้อจำกัดเรื่องพื้นที่ Disk และ API Costs ที่เคยเกิดปัญหามาก่อน โปรดปฏิบัติตามกฎเหล่านี้อย่างเคร่งครัด:
 
-1. **AI Circuit Breaker (ป้องกันกินเครดิตฟรี):** 
-   - หาก Gemini คืนค่า `402 (prepayment credits are depleted)` Inngest จะตัดวงจร (Pause) 10 นาทีทันที ห้ามนำออกเด็ดขาด
+1. **AI Circuit Breaker (ป้องกันกินเครดิตฟรี & ถนอมโควตา `agy`):** 
+   - หาก Gemini คืนค่า `402 (prepayment credits are depleted)` หรือ `agy` คืนค่า quota exhausted / auth error / unavailable ตัว Circuit Breaker บน `globalThis` (`src/lib/ai/extract.ts`) จะตัดวงจร (Pause) 10 นาทีทันที **และห้าม Fallback อัตโนมัติจาก `agy-cli` ไปหา Gemini API เด็ดขาด** ห้ามนำออก
+   - Inngest ตั้ง `throttle: { limit: 12, period: "1m" }` เพื่อลดความเสี่ยงโควตา `agy` เต็มระหว่าง Batch Sync
 2. **การจัดการ Queue ที่ซ้ำซ้อน (Pagination Bug):**
    - เคยมีบั๊กใน `/api/retry-pending` ที่ดึงข้อมูลซ้ำเข้ามาในคิว แก้ไขแล้วโดยเพิ่ม `.order('id')` คู่กับ `.range()`
    - ใน `src/lib/inngest/functions.ts` มี Guardrail: `if (item.status === 'completed') return;` เพื่อข้ามงานซ้ำทันที
@@ -56,10 +57,10 @@
 ---
 
 ## 5. การแสดงผล (User Interface)
-- **Feed View:** Infinite Scroll, รองรับ Native Embed (Iframe ของ YT/FB) หรือเล่นตรงผ่าน `<video>` tag ถ้าดึงไฟล์ .mp4 ได้
+- **Feed View:** Infinite Scroll, ตัวกรองแพลตฟอร์ม/References/ประเภทคอนเทนต์ (`ทั้งหมด / วิดีโอ / โพสต์`), ปุ่มสลับลำดับ (`ล่าสุดก่อน / เก่าสุดก่อน`), รองรับ Native Embed (Iframe ของ YT/FB) หรือเล่นตรงผ่าน `<video>` tag ถ้าดึงไฟล์ .mp4 ได้
 - **Map View:** แสดงหมุดสถานที่จาก AI ด้วย `react-leaflet` (Leaflet) พร้อมระบบค้นหาแบบ Adaptive Split View, Auto-fitBounds ทุกจุดที่ค้นพบ, Progressive Rendering, GPS Current Location (ดู `docs/MAPVIEW_SEARCH_SPEC.md`) และระบบรวมคอนเทนต์หลายไอเทมต่อ 1 พิกัด (Multi-Items per Location, ดู `docs/MAPVIEW_MULTI_ITEMS_SPEC.md`)
 - **Semantic Search:** ค้นหาเนื้อหาด้วย Context (Cosine Similarity) 
-- **AI Queue & Health Monitor:** ป้ายสถานะเรียลไทม์บน Header แสดงสถานะคิว Inngest / Gemini AI พร้อมปุ่มสั่ง Retry Pending และปลดระวาง DevSandbox ออกเพื่อความปลอดภัยของข้อมูล (ดู `docs/AI_QUEUE_MONITOR_AND_SANDBOX_REMOVAL_SPEC.md`) 
+- **AI Queue & Health Monitor + LLM Settings:** ป้ายสถานะเรียลไทม์บน Header แสดงสถานะคิว Inngest / โควตา `agy` / Circuit Breaker พร้อมปุ่มสั่ง Retry Pending และปุ่มไอคอนฟันเฟืองเปิด `LlmSettingsModal` (สลับ `agy-cli` / `gemini-api`, ดึงรายชื่อโมเดลจาก `agy models`, แสดงโควตา 5h/weekly, ตั้งเกณฑ์แจ้งเตือนโควตา, ปุ่มทดสอบ LLM) และปลดระวาง DevSandbox ออกเพื่อความปลอดภัยของข้อมูล (ดู `docs/AI_QUEUE_MONITOR_AND_SANDBOX_REMOVAL_SPEC.md`) 
 
 *(หมายเหตุ: ไฟล์ `prd.md` และ `IMPLEMENTATION_PLAN.md` เดิม เป็นข้อมูลเก่าและถูก Deprecated แล้ว ให้อ้างอิงการทำงานจากไฟล์นี้เป็นหลัก)*
 

@@ -1,41 +1,33 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { generateObject } from 'ai';
-import { z } from 'zod';
-import { google } from '@ai-sdk/google';
+import {
+  AgyAuthError,
+  AgyQuotaError,
+  AgyRateLimitError,
+  AgyUnavailableError,
+  AiCircuitPausedError,
+  extractSavedItemMetadata,
+} from '@/lib/ai/extract';
 
-// AI Extraction Schema for LLM using Zod
-const ExtractionSchema = z.object({
-  normalized_category: z.enum([
-    'Food & Cafe',
-    'Travel',
-    'Tech & Knowledge',
-    'Entertainment',
-    'Shopping',
-    'Lifestyle',
-    'General Content'
-  ]).describe('The main category of the content based on its title and caption.'),
-  tags: z.array(z.string()).max(5).describe('3-5 relevant keywords or hashtags.'),
-  extracted_locations: z.array(z.object({
-    name: z.string().describe('The name of the place, restaurant, or location mentioned.'),
-    type: z.string().describe('e.g., Cafe, Restaurant, Park, Museum, Mall, etc.')
-  })).describe('List of specific places or geographical locations mentioned in the content. Empty array if none.')
-});
+export const dynamic = 'force-dynamic';
 
 async function geocodeLocation(name: string) {
   // Using OpenStreetMap Nominatim API for free Geocoding (no API key required)
   // Note: Nominatim requires a User-Agent header
   try {
-    const res = await fetch(`https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(name + ' Thailand')}&format=json&limit=1`, {
-      headers: {
-        'User-Agent': 'FocusFavoriteApp/1.0'
+    const res = await fetch(
+      `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(name + ' Thailand')}&format=json&limit=1`,
+      {
+        headers: {
+          'User-Agent': 'FocusFavoriteApp/1.0',
+        },
       }
-    });
+    );
     const data = await res.json();
     if (data && data.length > 0) {
       return {
         lat: parseFloat(data[0].lat),
         lng: parseFloat(data[0].lon),
-        formatted_address: data[0].display_name
+        formatted_address: data[0].display_name,
       };
     }
   } catch (err) {
@@ -52,52 +44,70 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Missing title or caption' }, { status: 400 });
     }
 
-    const textToAnalyze = `
-      Platform: ${platform}
-      Title: ${title}
-      Caption: ${caption}
-    `;
+    const transcript = `Platform: ${platform || 'unknown'}\n${caption || ''}`.trim();
 
-    // Use Gemini
-    let model = null;
-    if (process.env.GOOGLE_GENERATIVE_AI_API_KEY) {
-      model = google('gemini-3.8-flash');
-    } else {
-      // Fallback rule-based if no API key is provided
-      console.warn("No AI API keys provided. Using fallback rule-based extraction.");
-      return NextResponse.json({
-        normalized_category: 'General Content',
-        tags: ['auto-extracted'],
-        extracted_locations: []
-      });
-    }
-
-    // Call LLM for structured extraction
-    const { object } = await generateObject({
-      model,
-      schema: ExtractionSchema,
-      prompt: `Analyze the following social media saved content and extract its category, tags, and specific real-world locations (like restaurants, cafes, tourist spots in Thailand or elsewhere).\n\nContent:\n${textToAnalyze}`
+    const extracted = await extractSavedItemMetadata({
+      title: title || '',
+      transcript,
+      itemId: 'api-process',
     });
 
-    // Geocode the extracted locations
+    // Geocode extracted locations (never geocode placeholder names!)
     const enrichedLocations = await Promise.all(
-      object.extracted_locations.map(async (loc) => {
-        const coords = await geocodeLocation(loc.name);
+      (extracted.object.places || []).map(async (loc) => {
+        const nameTrimmed = (loc.name || '').trim();
+        if (
+          !nameTrimmed ||
+          nameTrimmed === 'ไม่พบชื่อสถานที่' ||
+          loc.type === 'Unknown' ||
+          nameTrimmed.toLowerCase() === 'unknown'
+        ) {
+          return {
+            name: 'ไม่พบชื่อสถานที่',
+            type: 'Unknown',
+            lat: null,
+            lng: null,
+            place_id: 'failed_geocoding',
+          };
+        }
+
+        const coords = await geocodeLocation(nameTrimmed);
+        if (!coords) {
+          return {
+            ...loc,
+            lat: null,
+            lng: null,
+            place_id: 'failed_geocoding',
+          };
+        }
         return {
           ...loc,
-          ...(coords || { lat: 13.7563, lng: 100.5018, formatted_address: 'Bangkok, Thailand (Fallback)' })
+          ...coords,
         };
       })
     );
 
     return NextResponse.json({
-      normalized_category: object.normalized_category,
-      tags: object.tags,
-      extracted_locations: enrichedLocations
+      normalized_category: extracted.object.topics?.[0] || 'General Content',
+      topics: extracted.object.topics,
+      tags: extracted.object.tags,
+      extracted_locations: enrichedLocations,
+      provider: extracted.provider,
+      model: extracted.model,
+      durationMs: extracted.durationMs,
     });
-
   } catch (error: any) {
     console.error('AI Processing Error:', error);
-    return NextResponse.json({ error: error.message || 'Processing failed' }, { status: 500 });
+    const message = error?.message || 'Processing failed';
+    if (error instanceof AgyAuthError) {
+      return NextResponse.json({ error: message }, { status: 401 });
+    }
+    if (error instanceof AgyQuotaError || error instanceof AgyRateLimitError) {
+      return NextResponse.json({ error: message }, { status: 429 });
+    }
+    if (error instanceof AiCircuitPausedError || error instanceof AgyUnavailableError) {
+      return NextResponse.json({ error: message }, { status: 503 });
+    }
+    return NextResponse.json({ error: message }, { status: 500 });
   }
 }

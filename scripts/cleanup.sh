@@ -20,6 +20,11 @@ rm -rf "$HOME/.npm/_logs/"* 2>/dev/null
 find "$(dirname "$0")/../.logs" -type f -mtime +1 -delete 2>/dev/null
 # 5) yt-dlp cache
 rm -rf "$HOME/.cache/yt-dlp" 2>/dev/null
+# 6) Stale files inside our empty agy CLI sandbox dir older than 60 min
+#    (NEVER touch ~/.gemini/antigravity-cli user data)
+if [ -d "$T/focus-agy-sandbox" ]; then
+  find "$T/focus-agy-sandbox" -mindepth 1 -mmin +60 -exec rm -rf {} + 2>/dev/null
+fi
 
 after=$(df -k / | awk 'NR==2{print $4}')
 freed=$(( (after - before) / 1024 ))

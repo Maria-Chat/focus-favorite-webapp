@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect, useMemo } from 'react';
 import { SavedItem, Platform, LocationItem } from '../types';
-import { Search, MapPin, ExternalLink, Sparkles, Filter, Play, Tag, ChevronDown, X, Trash2, ArrowUp, MoreVertical, Edit3, Plus, Star } from 'lucide-react';
+import { Search, MapPin, ExternalLink, Sparkles, Filter, Play, Tag, ChevronDown, X, Trash2, ArrowUp, ArrowUpDown, MoreVertical, Edit3, Plus, Star, Video, FileText } from 'lucide-react';
 
 interface FeedViewProps {
   items: SavedItem[];
@@ -75,6 +75,8 @@ export const FeedView: React.FC<FeedViewProps> = ({ items, onOpenMapLocation, on
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedPlatform, setSelectedPlatform] = useState<Platform | 'all'>('all');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
+  const [selectedContentType, setSelectedContentType] = useState<'all' | 'video' | 'post'>('all');
+  const [sortOrder, setSortOrder] = useState<'newest' | 'oldest'>('newest');
   const [showOnlyReference, setShowOnlyReference] = useState(false);
   const [searchMode, setSearchMode] = useState<'hybrid' | 'semantic'>('hybrid');
   const [activeEmbedId, setActiveEmbedId] = useState<string | null>(null);
@@ -84,7 +86,7 @@ export const FeedView: React.FC<FeedViewProps> = ({ items, onOpenMapLocation, on
 
   useEffect(() => {
     setVisibleCount(20);
-  }, [searchQuery, selectedPlatform, selectedCategory, showOnlyReference, searchMode, items]);
+  }, [searchQuery, selectedPlatform, selectedCategory, selectedContentType, sortOrder, showOnlyReference, searchMode, items]);
 
   const observerTarget = React.useRef<HTMLDivElement>(null);
 
@@ -335,30 +337,49 @@ export const FeedView: React.FC<FeedViewProps> = ({ items, onOpenMapLocation, on
       .map(entry => entry[0]);
   }, [items]);
 
-  // Filter items based on query & selected filters
-  const filteredItems = items.filter((item) => {
-    // If semantic search is active and we have results
+  // Filter & sort items based on query & selected filters
+  const filteredItems = useMemo(() => {
+    // If semantic search is active and we have results, preserve pgvector similarity ordering
     if (searchMode === 'semantic' && searchQuery.trim()) {
-      if (!semanticItemIds) return false; // Still loading or no results
-      return semanticItemIds.includes(item.id);
+      if (!semanticItemIds) return [];
+      const orderMap = new Map<string, number>();
+      semanticItemIds.forEach((id, idx) => orderMap.set(id, idx));
+      return items
+        .filter((item) => {
+          const matchesContentType = selectedContentType === 'all' || item.content_type === selectedContentType;
+          const matchesRef = !showOnlyReference || item.is_reference;
+          return matchesContentType && matchesRef && orderMap.has(item.id);
+        })
+        .sort((a, b) => (orderMap.get(a.id) ?? 0) - (orderMap.get(b.id) ?? 0));
     }
-
-    const matchesPlatform = selectedPlatform === 'all' || item.platform === selectedPlatform;
-    const matchesCategory = selectedCategory === 'all' || item.normalized_category === selectedCategory;
-    const matchesRef = !showOnlyReference || item.is_reference;
-
-    if (!searchQuery.trim()) return matchesPlatform && matchesCategory && matchesRef;
 
     const q = searchQuery.toLowerCase();
     const cleanQ = q.startsWith('#') ? q.slice(1) : q;
-    
-    const matchesTitle = item.original_title?.toLowerCase().includes(q) || false;
-    const matchesCaption = item.original_caption?.toLowerCase().includes(q) || false;
-    const matchesTags = item.tags?.some((t) => t?.toLowerCase().includes(cleanQ)) || false;
-    const matchesLocation = item.extracted_locations?.some((l) => l.name?.toLowerCase().includes(q)) || false;
+    const hasQuery = Boolean(searchQuery.trim());
 
-    return matchesPlatform && matchesCategory && matchesRef && (matchesTitle || matchesCaption || matchesTags || matchesLocation);
-  });
+    const filtered = items.filter((item) => {
+      const matchesPlatform = selectedPlatform === 'all' || item.platform === selectedPlatform;
+      const matchesCategory = selectedCategory === 'all' || item.normalized_category === selectedCategory;
+      const matchesContentType = selectedContentType === 'all' || item.content_type === selectedContentType;
+      const matchesRef = !showOnlyReference || item.is_reference;
+
+      if (!matchesPlatform || !matchesCategory || !matchesContentType || !matchesRef) return false;
+      if (!hasQuery) return true;
+
+      const matchesTitle = item.original_title?.toLowerCase().includes(q) || false;
+      const matchesCaption = item.original_caption?.toLowerCase().includes(q) || false;
+      const matchesTags = item.tags?.some((t) => t?.toLowerCase().includes(cleanQ)) || false;
+      const matchesLocation = item.extracted_locations?.some((l) => l.name?.toLowerCase().includes(q)) || false;
+
+      return matchesTitle || matchesCaption || matchesTags || matchesLocation;
+    });
+
+    return filtered.sort((a, b) => {
+      const timeA = new Date(a.created_at).getTime() || 0;
+      const timeB = new Date(b.created_at).getTime() || 0;
+      return sortOrder === 'newest' ? timeB - timeA : timeA - timeB;
+    });
+  }, [items, searchMode, searchQuery, semanticItemIds, selectedPlatform, selectedCategory, selectedContentType, showOnlyReference, sortOrder]);
 
   const getPlatformBadge = (platform: Platform) => {
     switch (platform) {
@@ -433,9 +454,40 @@ export const FeedView: React.FC<FeedViewProps> = ({ items, onOpenMapLocation, on
               <Star className={`w-3.5 h-3.5 ${showOnlyReference ? 'fill-current' : ''}`} />
               <span>References</span>
             </button>
+
+            {/* Content Type Filter Pills */}
+            <div className="w-px h-4 bg-slate-700/50 mx-1"></div>
+            {([
+              { id: 'all', label: 'ทั้งหมด' },
+              { id: 'video', label: 'วิดีโอ' },
+              { id: 'post', label: 'โพสต์' },
+            ] as const).map((ct) => (
+              <button
+                key={ct.id}
+                onClick={() => setSelectedContentType(ct.id)}
+                className={`px-3 py-1 rounded-full text-xs font-medium flex items-center space-x-1 shrink-0 transition-all ${
+                  selectedContentType === ct.id
+                    ? 'bg-indigo-600 text-white font-semibold shadow-sm shadow-indigo-600/30'
+                    : 'bg-slate-800/80 text-slate-400 hover:text-slate-200 hover:bg-slate-700/50'
+                }`}
+              >
+                {ct.id === 'video' && <Video className="w-3 h-3" />}
+                {ct.id === 'post' && <FileText className="w-3 h-3" />}
+                <span>{ct.label}</span>
+              </button>
+            ))}
           </div>
 
-
+          {/* Sort Order Toggle */}
+          <button
+            onClick={() => setSortOrder((prev) => (prev === 'newest' ? 'oldest' : 'newest'))}
+            disabled={searchMode === 'semantic' && Boolean(searchQuery.trim())}
+            title="สลับลำดับการแสดงผล (ล่าสุด / เก่าสุด)"
+            className="px-3 py-1 rounded-full text-xs font-medium flex items-center space-x-1.5 shrink-0 bg-slate-800/80 text-slate-200 hover:bg-slate-700/70 border border-slate-700/60 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            <ArrowUpDown className="w-3 h-3 text-indigo-400" />
+            <span>{sortOrder === 'newest' ? 'ล่าสุดก่อน' : 'เก่าสุดก่อน'}</span>
+          </button>
         </div>
 
         {/* Quick Tag Filters */}
