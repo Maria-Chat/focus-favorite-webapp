@@ -8,4 +8,10 @@ const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || 'placeholder
 export const supabase = createClient(supabaseUrl, supabaseAnonKey);
 
 // Admin client for backend serverless route handlers (bypasses RLS if needed)
-export const supabaseAdmin = createClient(supabaseUrl, supabaseServiceKey);
+// Force cache: 'no-store' so Next.js 14 never serves stale Supabase REST GET
+// responses from .next/cache/fetch-cache (e.g., stale /api/retry-pending results).
+export const supabaseAdmin = createClient(supabaseUrl, supabaseServiceKey, {
+  global: {
+    fetch: (url, options = {}) => fetch(url, { ...options, cache: 'no-store' }),
+  },
+});

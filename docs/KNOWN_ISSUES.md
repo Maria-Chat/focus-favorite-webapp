@@ -139,3 +139,17 @@
 - ใน `src/app/api/ingest/route.ts`: ใช้ `client_created_at` (หาก valid และไม่ล้ำอนาคตเกิน 60 วิ) ไม่งั้น fallback เป็น `new Date(batchBaseMs - idx * 100).toISOString()`
 - แก้ลำดับ `created_at` ย้อนหลังของข้อมูลรอบ 30 ธ.ค. (2,373 รายการ) ใน Supabase เรียบร้อยแล้วโดยไม่แตะคอลัมน์อื่น
 - **ห้าม** กลับไปใช้ `new Date().toISOString()` ตรงๆ ใน `.map()` ของ `/api/ingest`
+
+---
+
+## 8. Next.js 14 แคช Supabase REST GET response ใน `fetch-cache` (`/api/retry-pending`)
+
+**อาการที่พบ (เหตุการณ์ 2026-12-31):**
+- เรียก `GET /api/retry-pending` แล้วคืน `"Successfully queued 29 pending item(s)"` ทั้งที่ใน Supabase มี `pending` จริง **565 รายการ** (ค่า `29` เป็นผลลัพธ์เก่าที่ค้างอยู่จากรอบก่อนหน้าใน `.next/cache/fetch-cache`)
+
+**สาเหตุ:**
+- Next.js 14 patch `global.fetch()` ให้ cache GET response เป็นค่าเริ่มต้น และ Supabase JS v2 ยิง query ผ่าน `fetch()` แบบ GET จึงถูกแคชไว้ แม้จะใส่ `export const dynamic = 'force-dynamic'` แล้วก็ตาม
+
+**✅ วิธีที่ถูกต้อง (แก้แล้ว 2026-12-31):**
+- ใน `src/lib/supabase.ts`: ส่ง custom `global.fetch` พร้อม `cache: 'no-store'` ให้ `supabaseAdmin` ทุกครั้ง (**ห้ามลบออก**)
+- ใน `src/app/api/retry-pending/route.ts`: ใส่ทั้ง `export const dynamic = 'force-dynamic'`, `export const fetchCache = 'force-no-store'`, และ `export const revalidate = 0`
